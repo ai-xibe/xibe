@@ -5,7 +5,7 @@ One small native binary. Use the Claude, ChatGPT or Copilot plan you already pay
 <sub>Pronounced X-I-B-E.</sub>
 
 <p>
-  <img src="xibe.gif" alt="xibe fixing a failing test: plan, map the repo, run the tests, search, read, send a subagent, edit, patch, write a test, re-run, review" width="780" />
+  <img src="https://xibe.ai/xibe.gif" alt="xibe fixing a failing test: plan, map the repo, run the tests, search, read, send a subagent, edit, patch, write a test, re-run, review" width="780" />
   <br><sub>A real session with the current release, replayed from the terminal.</sub>
 </p>
 
