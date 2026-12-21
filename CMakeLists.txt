@@ -1,0 +1,931 @@
+cmake_minimum_required(VERSION 3.28...3.31)
+project(xibe
+    VERSION     0.9.83
+    DESCRIPTION "A fast terminal coding agent (TUI) in modern C++"
+    LANGUAGES   CXX)
+
+# Project CMake modules (test registry, and — as the redesign lands — the
+# extracted toolchain/standalone/hardening includes) live under cmake/.
+list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+
+# What platform this build is for, asked of the C++ headers (jaal decides it
+# once; maya re-exports it): MAYA_TARGET_WINDOWS / _APPLE / _LINUX / ...
+# Every platform branch below reads these, never WIN32 / APPLE / UNIX /
+# CMAKE_SYSTEM_NAME (the one_os_cmake test). See cmake/XibeTarget.cmake.
+include(XibeTarget)
+
+# ── Memory-aware Ninja job pools ─────────────────────────────────────────────
+# Ninja's default -j is cores+2, but a maya-heavy TU peaks at ~2.2 GB RSS in
+# cc1plus. -j12 on a 31 GB / 12-thread Linux box filled RAM and thrashed swap
+# (load 32). Size the pools by RAM as well as cores, so a bare
+# `cmake --build build` can't OOM the machine:
+#   compile = min(cores, RAM / XIBE_COMPILE_MEM_MB)
+#   link    = min(compile, RAM / XIBE_LINK_MEM_MB)  (LTO links are huge)
+# Pools are set BEFORE any add_subdirectory, so maya/mcp-cpp/etc. obey them
+# too. Override with -DXIBE_COMPILE_JOBS=N / -DXIBE_LINK_JOBS=N. An
+# explicit `-jN` still caps the total, but no pool ever goes above its size.
+# GNU ld on MinGW loads every object's full symbol table into memory; four
+# test links at once exhausted a 63 GB box ("could not read symbols: memory
+# exhausted"), so on MinGW links run one at a time.
+if(CMAKE_GENERATOR MATCHES "Ninja")
+    cmake_host_system_information(RESULT _xibe_mem_mb QUERY TOTAL_PHYSICAL_MEMORY)
+    cmake_host_system_information(RESULT _xibe_cores  QUERY NUMBER_OF_LOGICAL_CORES)
+    # Keep max(4 GiB, RAM/8) for the desktop, browser, other builds: on a
+    # dev box the compiler never has the whole machine to itself.
+    math(EXPR _xibe_reserve_mb "${_xibe_mem_mb} / 8")
+    if(_xibe_reserve_mb LESS 4096)
+        set(_xibe_reserve_mb 4096)
+    endif()
+    math(EXPR _xibe_mem_mb "${_xibe_mem_mb} - ${_xibe_reserve_mb}")
+    if(_xibe_mem_mb LESS 1024)
+        set(_xibe_mem_mb 1024)
+    endif()
+    set(XIBE_COMPILE_MEM_MB 3072 CACHE STRING "RAM budget per compile job (MiB) for pool sizing")
+    if(MAYA_TARGET_MINGW)
+        set(_xibe_link_mb 1000000)        # effectively: one link at a time
+    elseif(NOT CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+        set(_xibe_link_mb 8192)           # ThinLTO backends fan out per link (empty ⇒ Release later)
+    else()
+        set(_xibe_link_mb 3072)
+    endif()
+    set(XIBE_LINK_MEM_MB ${_xibe_link_mb} CACHE STRING "RAM budget per link job (MiB) for pool sizing")
+
+    math(EXPR _xibe_cj "${_xibe_mem_mb} / ${XIBE_COMPILE_MEM_MB}")
+    if(_xibe_cj GREATER _xibe_cores)
+        set(_xibe_cj ${_xibe_cores})
+    endif()
+    if(_xibe_cj LESS 1)
+        set(_xibe_cj 1)
+    endif()
+    math(EXPR _xibe_lj "${_xibe_mem_mb} / ${XIBE_LINK_MEM_MB}")
+    if(_xibe_lj GREATER _xibe_cj)
+        set(_xibe_lj ${_xibe_cj})
+    endif()
+    if(_xibe_lj LESS 1)
+        set(_xibe_lj 1)
+    endif()
+
+    # 0 = auto, re-derived on every configure so a moved build tree or a
+    # RAM upgrade is picked up; any other value is taken as given.
+    set(XIBE_COMPILE_JOBS 0 CACHE STRING "Concurrent compile jobs (Ninja pool; 0 = auto from RAM/cores)")
+    set(XIBE_LINK_JOBS    0 CACHE STRING "Concurrent link jobs (Ninja pool; 0 = auto from RAM)")
+    if(XIBE_COMPILE_JOBS GREATER 0)
+        set(_xibe_cj ${XIBE_COMPILE_JOBS})
+    endif()
+    if(XIBE_LINK_JOBS GREATER 0)
+        set(_xibe_lj ${XIBE_LINK_JOBS})
+    endif()
+
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS
+        xibe_compile=${_xibe_cj} xibe_link=${_xibe_lj})
+    set(CMAKE_JOB_POOL_COMPILE xibe_compile)
+    set(CMAKE_JOB_POOL_LINK    xibe_link)
+    message(STATUS "xibe: job pools — ${_xibe_cj} compile / ${_xibe_lj} link "
+                   "(${_xibe_cores} threads, ${_xibe_mem_mb} MiB RAM budgeted)")
+endif()
+
+# No C++ modules anywhere in the tree. With scanning on, every target gets
+# ninja dyndep files, and ninja 1.13 can assert on those mid-build
+# (RefreshDyndepDependents). Off globally so no target is missed.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+# Toolchain: compiler cache, C++ standard + fallback, default build type,
+# MSVC Release flag normalization. See cmake/XibeToolchain.cmake.
+include(XibeToolchain)
+
+# Pre-submodule setup: standalone/static knobs, ISA baseline, LTO/IPO gating,
+# mimalloc + maya toggles, platform aliases. See cmake/XibeStandalone.cmake.
+include(XibeStandalone)
+
+# Dependency acquisition: submodule auto-pull, FetchContent, add_subdirectory
+# for acp/mcp/rag, nghttp2 discovery. See cmake/XibeSubmodules.cmake.
+include(XibeSubmodules)
+
+# Per-domain source group lists (XIBE_*_SOURCES). See cmake/XibeSources.cmake.
+include(XibeSources)
+include(CheckCXXSourceCompiles)
+
+# ── Shared compile flags ────────────────────────────────────────────────
+# All xibe TUs (the main binary, the shared OBJECT libraries below, and
+# every test) MUST compile with byte-identical flags. The arch flag
+# (-march / /arch) bakes intrinsic selection and ABI into each .o; mixing
+# objects built with different flags is undefined. Centralise here so the
+# OBJECT libs and the exe can't drift.
+function(xibe_apply_compile_flags tgt)
+if(MSVC)
+    target_compile_options(${tgt} PRIVATE
+        /W4
+        /utf-8                 # treat source and exec charsets as UTF-8
+        /std:c++latest         # opt into C++26 library bits beyond /std:c++23
+        /permissive-           # strict conformance
+        /Zc:preprocessor       # conforming preprocessor
+        /Zc:__cplusplus        # report real __cplusplus value
+        /Zc:inline             # drop unreferenced COMDATs at compile time
+        /Zc:throwingNew        # assume ::new never returns null
+        /EHsc
+        /bigobj                # maya's templates blow past default sections
+        /MP                    # parallel compilation across TUs
+        /wd4100                # unreferenced formal parameter — common in lambdas
+        /wd4127                # conditional expression is constant (if constexpr paths)
+        /wd4324                # structure padded due to alignment specifier
+        # ── Release-only aggressive optimization ─────────────────────
+        $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:
+            /O2                #  max-speed optimization
+            /Ob3               #  aggressive inlining beyond /Ob2
+            /Oi                #  intrinsic functions
+            /Ot                #  favor speed over size
+            /Oy                #  omit frame pointer (frees a GPR)
+            /GL                #  whole-program optimization (pairs with /LTCG)
+            /GF                #  eliminate duplicate strings
+            /Gy                #  function-level linking (linker /OPT:ICF/REF fodder)
+            /Gw                #  package globals for linker to fold/strip
+            # Deliberately NOT here:
+            #   /GS-   stack cookies stay ON. This binary parses HTTP/2, SSE,
+            #          JSON and MCP frames from remote servers; "a TUI, not a
+            #          daemon" is not a threat model. The cost is ~1%.
+            #   /fp:fast  lets the optimiser assume no NaN/Inf, which deletes
+            #          isfinite() guards and breaks clamp() on scores and
+            #          model-supplied numbers. Default /fp:precise.
+            #   /Qpar  the auto-paralleliser spawns its own threads behind the
+            #          runtime's back; parallelism here is explicit (maya::scope).
+            /GR                #  keep RTTI (context.hpp uses typeid)
+            $<$<STREQUAL:${XIBE_ARCH},avx2>:/arch:AVX2>    # Haswell+ / Zen1+
+            $<$<STREQUAL:${XIBE_ARCH},avx>:/arch:AVX>      # Sandy/Ivy Bridge
+            # MSVC has no /arch:SSE2 (it's the default on x64) or /arch:native;
+            # both map to "no flag" — the default x64 codegen already assumes
+            # SSE2. `native` on MSVC degrades to the default baseline.
+        >
+    )
+    target_compile_definitions(${tgt} PRIVATE
+        _CRT_SECURE_NO_WARNINGS
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:NDEBUG>
+    )
+else()
+    target_compile_options(${tgt} PRIVATE
+        -Wall -Wextra -Wpedantic
+        -Wno-deprecated-declarations
+        # Designated init like `TextElement{.content=…, .style=…}` is the
+        # intentional pattern across the view layer — leaving cache fields
+        # default-initialized is correct, not a bug. -Wmissing-field-
+        # initializers (a -Wextra default) doesn't model that.
+        -Wno-missing-field-initializers
+    )
+    # Clang 18+ split partial *designated* initializers into their own
+    # warning that -Wno-missing-field-initializers no longer covers. Same
+    # intentional pattern, same benign default-init — suppress it too.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(${tgt} PRIVATE
+            -Wno-missing-designated-field-initializers)
+    endif()
+    # GCC -Wmaybe-uninitialized produces false positives on std::variant moves
+    # of designated-initialized aggregates (maya's Element{TextElement{...}} pattern).
+    # The warnings escape -isystem because they fire during late optimization.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(${tgt} PRIVATE -Wno-maybe-uninitialized)
+    endif()
+
+    # NOTE: -ffunction-sections/-fdata-sections + --gc-sections were measured
+    # here and gave ZERO size win — the whole-program LTO link (default on)
+    # already performs cross-module dead-code elimination before a section GC
+    # would ever run, so the section split is pure redundant compile cost.
+    # Left out deliberately; if LTO is ever disabled, revisit.
+
+    # macOS SDK + GCC: <mach/port.h> uses `_Static_assert` (C keyword) in
+    # arm64 macros that fire from any TU pulling in mach headers (e.g.
+    # subprocess.cpp via <spawn.h>). Alias the C spelling to its C++
+    # equivalent so the SDK headers parse under GCC's C++ frontend.
+    if(MAYA_TARGET_APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_definitions(${tgt} PRIVATE
+            _Static_assert=static_assert)
+    endif()
+endif()
+endfunction()
+
+# ── Directory-wide sanitizer (instruments EVERYTHING, incl. tests) ─────────
+# The target-scoped XIBE_SANITIZE below only instruments the `xibe`
+# exe. But the memory-safety bugs a Rust advocate points at (use-after-free,
+# buffer overrun, UB) are exercised by the TEST SUITE, which links the shared
+# OBJECT libraries — not the exe. To catch them we need the sanitizer on the
+# object libs and the test binaries too. XIBE_SANITIZE_ALL does that by
+# injecting the flags DIRECTORY-WIDE, here, BEFORE any target is defined, so
+# every xibe TU (objlibs + exe + tests) and their links carry it.
+#
+#   cmake -B build-asan -DXIBE_SANITIZE_ALL=address,undefined \
+#         -DXIBE_BUILD_TESTS=ON && cmake --build build-asan --target tests \
+#         && ctest --test-dir build-asan
+#
+# This is xibe's Rust-grade memory-safety GATE: the borrow checker proves
+# absence of these bugs at compile time; we prove it by running the whole
+# suite under ASan+UBSan. Different mechanism, same guarantee for the paths
+# the tests cover.
+set(XIBE_SANITIZE_ALL "" CACHE STRING
+    "Comma-separated sanitizers applied to ALL xibe TUs incl. tests (e.g. address,undefined). Empty to disable.")
+if(XIBE_SANITIZE_ALL AND NOT MSVC)
+    message(STATUS "xibe: WHOLE-TREE sanitizer -fsanitize=${XIBE_SANITIZE_ALL} "
+                   "(objlibs + exe + tests)")
+    add_compile_options(-fsanitize=${XIBE_SANITIZE_ALL}
+                        -fno-omit-frame-pointer -g -O1 -fno-lto)
+    add_link_options(-fsanitize=${XIBE_SANITIZE_ALL} -fno-lto)
+    # GCC's sanitizers instrument the module-level `constexpr std::array`
+    # catalogs (spec.hpp kCatalog, etc.), and that instrumentation leaks
+    # poisoned pointer arithmetic into the `consteval` evaluation of the
+    # static_assert PROOFS that walk them — they then fail to compile with
+    # "not a constant expression". This is a GCC limitation, not a proof bug:
+    # the SAME proofs compile and pass in every normal (non-sanitizer) build,
+    # which is the primary gate. So we define XIBE_SANITIZER_BUILD and let
+    # the few catalog-walking proof blocks skip themselves ONLY in the
+    # sanitizer build — the sanitizer's job is to check RUNTIME memory safety
+    # (UAF / overflow / UB), not to re-run compile-time proofs that already
+    # ran green elsewhere.
+    add_compile_definitions(XIBE_SANITIZER_BUILD=1)
+endif()
+
+# ── Shared OBJECT libraries ─────────────────────────────────────────────
+# Compile every shared TU EXACTLY ONCE into an OBJECT library, then reuse
+# the objects (via $<TARGET_OBJECTS:...>) in the main binary AND every
+# test. Before this, each of the ~20 test targets recompiled the full
+# provider+tool+runtime source set into its own object dir — a clean
+# `--target tests` rebuilt the entire codebase ~20 times. With OBJECT
+# libraries the shared cost is paid once; a test rebuild is just its own
+# .cpp + a link.
+#
+# `xibe_objlib(NAME src...)` defines the lib, wires the include dir +
+# the project compile flags, and links the
+# header-providing libs as INTERFACE deps so transitive #includes resolve
+# during compilation (OBJECT libs don't link, but they DO need the
+# headers). maya/json/simdjson/nghttp2/openssl all expose their include
+# dirs through their imported targets.
+# Precompiled header. IMPLEMENTED + benchmarked, DEFAULT OFF: on the primary
+# dev target (8-core Apple Silicon, Apple clang) a shared PCH MEASURED NET-
+# NEGATIVE — cold objlib compile 89 s → 96-98 s. The libc++ prefix expands to a
+# ~19 MB PCH whose per-TU load cost + the serial anchor-compile + lost
+# parallelism exceed the parse savings, and even single-TU incremental rebuild
+# showed no win (1.70 s → 1.77 s). Kept as an opt-in: CI runners with fewer
+# cores / cold I/O, or a different toolchain, may still benefit — flip on with
+# -DXIBE_PCH=ON and re-measure. The REUSE_FROM wiring in xibe_objlib is
+# correct either way. See cmake/BEST_PRACTICES.md §2 (Gap D).
+option(XIBE_PCH "Share a precompiled STL/maya-core header prefix across the object libraries. Measured net-negative on 8-core Apple clang (see comment); opt-in for other toolchains/CI." OFF)
+
+# Unity (jumbo) build. This tree is INSTANTIATION-bound (std::variant/std::visit
+# over maya's wide Element tree — see cmake/BEST_PRACTICES.md §8): the same
+# template machinery is re-instantiated in every TU. Unity batches TUs so those
+# instantiations are shared within a batch — MEASURED 3.2x cold on the largest
+# objlib (runtime_obj 50.5s→15.6s). DEFAULT OFF because it PENALISES incremental
+# rebuilds (editing one file rebuilds its whole batch), so it's for COLD/CI/
+# fresh-clone builds, never the dev edit-loop (use the `dev` preset for that).
+# Batch size 8 balances instantiation sharing against incremental cost.
+option(XIBE_UNITY_BUILD "Unity/jumbo build of the object libraries (big COLD-build win on this instantiation-bound tree; hurts incremental — for CI/cold only)." OFF)
+set(XIBE_UNITY_BATCH 8 CACHE STRING "TUs per unity batch when XIBE_UNITY_BUILD=ON")
+
+# ── Fast debug builds ───────────────────────────────────────────
+#
+# The edit-build loop was 36s for a ONE-FILE change. Measured on this tree
+# (GCC 16, 12 cores), that splits as:
+#
+#   compile one TU (meta.cpp)   ~10s   of which ~11s is -g on the biggest TUs
+#   link xibe                ~26s   an 827 MB binary through ld.bfd
+#
+# So the loop is LINK-bound, and the link is huge because full DWARF from
+# every objlib lands in it. Two changes, both Debug-only:
+#
+#   -g1  — line tables + function boundaries, no local-variable DWARF.
+#          Measured 23.7s -> 17.9s on the largest TU (-g0 is 12.8s, so ~half
+#          the remaining debug cost is the part that gives backtraces, which
+#          is the part worth keeping). Backtraces, file:line, and breakpoints
+#          all still work; `print localvar` in gdb does not. That is the right
+#          trade for a loop whose debugging is overwhelmingly "where did it
+#          crash" — and `--preset debug-full` exists for the other days.
+#
+# NOTE on fast linkers: they only work here because Debug now has LTO OFF (see
+# cmake/XibeStandalone.cmake). While debug objects were GCC SLIM LTO
+# bytecode ("__gnu_lto_slim", no real symbol table — only GNU ld reads those,
+# via the GCC plugin), lld failed with a wall of bogus "undefined symbol"
+# errors for functions that were demonstrably present. That was the symptom;
+# the LTO-on-a-debug-build was the disease.
+#
+# Release is untouched: it keeps full -O3 + LTO + strip.
+option(XIBE_FAST_DEBUG
+       "Debug builds: lighter debug info (-g1) + a fast linker. Big edit-loop win; costs local-variable inspection in gdb."
+       ON)
+
+if(XIBE_FAST_DEBUG AND NOT MSVC AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+    # -g1 REPLACES the -g that CMAKE_CXX_FLAGS_DEBUG hardcodes; appending would
+    # leave both on the command line and the last one wins non-obviously.
+    string(REGEX REPLACE "(^| )-g( |$)" "\\1-g1\\2"
+           CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+    string(REGEX REPLACE "(^| )-g( |$)" "\\1-g1\\2"
+           CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+
+    # Split DWARF: debug info goes to per-object .dwo files instead of into
+    # the objects, so the LINKER never reads it.
+    #
+    # This is the biggest single edit-loop win left on this tree, because the
+    # debug loop here is link-bound, not compile-bound. Measured, GCC 16 /
+    # 12 cores / mold, one-file change with reconfigure excluded:
+    #
+    #   -g1                 compile 22ms  link 10.5s   binary 801 MB
+    #   -g1 -gsplit-dwarf   compile 22ms  link  ~4s    binary 428 MB
+    #
+    # The compile is already 22ms thanks to ccache; every remaining second
+    # was mold walking 801 MB of DWARF that the executable does not need at
+    # link time. Halving the image halves the link.
+    #
+    # Costs, both small: ~370 .dwo files alongside the objects (they live in
+    # the build tree and die with it), and gdb needs the .dwo present to show
+    # source lines -- which it is, since nobody ships or moves a debug build.
+    # `-DXIBE_FAST_DEBUG=OFF` (the `debug-full` preset) still gives plain
+    # -g with everything inline for anyone who wants a self-contained image.
+    #
+    # Probed rather than assumed: -gsplit-dwarf is GCC/Clang-only, and a
+    # toolchain that takes the flag but cannot emit .dwo would silently
+    # produce a debug build with no debug info.
+    include(CheckCXXCompilerFlag)
+    set(CMAKE_REQUIRED_FLAGS -gsplit-dwarf)
+    check_cxx_compiler_flag("" XIBE_HAS_SPLIT_DWARF)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(XIBE_HAS_SPLIT_DWARF)
+        string(APPEND CMAKE_CXX_FLAGS_DEBUG " -gsplit-dwarf")
+        string(APPEND CMAKE_C_FLAGS_DEBUG   " -gsplit-dwarf")
+        message(STATUS "xibe: split DWARF on (debug info in .dwo; halves the link).")
+    endif()
+
+    # A faster linker, if one is installed. mold beats lld beats ld.bfd, and
+    # both are drop-in for ELF. Probed by ACTUALLY LINKING rather than by
+    # looking for the binary: a present-but-unusable linker would otherwise
+    # fail the whole build, and this block exists to make builds faster, not
+    # more fragile.
+    include(CheckCXXSourceCompiles)
+    foreach(_ld mold lld)
+        set(CMAKE_REQUIRED_LINK_OPTIONS -fuse-ld=${_ld})
+        check_cxx_source_compiles("int main(){return 0;}" XIBE_HAS_LD_${_ld})
+        unset(CMAKE_REQUIRED_LINK_OPTIONS)
+        if(XIBE_HAS_LD_${_ld})
+            add_link_options(-fuse-ld=${_ld})
+            set(_xibe_fast_ld ${_ld})
+            break()
+        endif()
+    endforeach()
+    message(STATUS "xibe: fast debug — -g1, no LTO, "
+                   "${_xibe_fast_ld} linker")
+endif()
+
+function(xibe_objlib name)
+    add_library(${name} OBJECT ${ARGN})
+    target_include_directories(${name} PRIVATE include)
+    # No XIBE_VERSION here: only src/version.cpp sees it (set below), so a
+    # version bump recompiles one file instead of every TU.
+    # No C++20 module scanning. This tree uses headers, not modules, so the
+    # scan finds nothing -- but CMake still passes `-fmodule-mapper=<...>.modmap`
+    # to every compile, and ccache classifies that as an UNSUPPORTED COMPILER
+    # OPTION and refuses to cache the TU. Measured: 100% uncacheable calls with
+    # scanning on, so `ccache` was installed and doing nothing.
+    #
+    # maya already does this for the same reason (see third_party/maya/CMakeLists.txt,
+    # which also hit a scan-vs-archive ordering bug). Turning it off here makes
+    # the object libraries cacheable and is otherwise a no-op.
+    set_target_properties(${name} PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+    if(XIBE_UNITY_BUILD)
+        set_target_properties(${name} PROPERTIES
+            UNITY_BUILD ON
+            UNITY_BUILD_BATCH_SIZE ${XIBE_UNITY_BATCH})
+    endif()
+    # Precompiled header (opt-out via -DXIBE_PCH=OFF). The prefix
+    # (cmake/xibe_pch.hpp) is the ~26 ubiquitous, stable STL/maya-core
+    # headers included by 30-60% of TUs. Compiled ONCE on the first objlib and
+    # REUSE_FROM'd by the rest, so the whole shared object set shares one PCH.
+    # Biggest compile-time lever for this header/template-heavy tree.
+    if(XIBE_PCH)
+        if(NOT DEFINED XIBE_PCH_ANCHOR)
+            # First objlib owns the actual PCH compilation; set a global anchor.
+            set(XIBE_PCH_ANCHOR ${name} PARENT_SCOPE)
+            set(XIBE_PCH_ANCHOR ${name})   # local, for the reuse branch below
+            target_precompile_headers(${name} PRIVATE
+                ${CMAKE_SOURCE_DIR}/cmake/xibe_pch.hpp)
+        else()
+            target_precompile_headers(${name} REUSE_FROM ${XIBE_PCH_ANCHOR})
+        endif()
+    endif()
+    # MCP integration is compile-gated. When ON, every objlib sees the macro
+    # (registry.cpp branches on it) and the mcp-cpp INTERFACE include dir (so
+    # the xibe-facing header chain resolves); only xibe_mcp_obj actually
+    # pulls the heavy <mcp/*.hpp> templates in.
+    if(XIBE_MCP)
+        target_compile_definitions(${name} PRIVATE XIBE_MCP=1)
+        if(TARGET mcp::mcp)
+            target_link_libraries(${name} PRIVATE mcp::mcp)
+        endif()
+        # The tool set is served by the mcp-cpp toolset; fs_helpers.cpp (in
+        # xibe_tool_obj) now mirrors the workspace root into mcp's util
+        # layer, so every objlib needs mcp::tools' include dir resolvable.
+        if(TARGET mcp::tools)
+            target_link_libraries(${name} PRIVATE mcp::tools)
+        endif()
+    else()
+        target_compile_definitions(${name} PRIVATE XIBE_MCP=0)
+    endif()
+    xibe_apply_compile_flags(${name})
+    # mem.hpp includes <mimalloc.h> when the allocator is enabled. OBJECT libs
+    # need the include path and compile definition even though final linking is
+    # performed by the executable target.
+    if(XIBE_HAS_MIMALLOC)
+        target_link_libraries(${name} PRIVATE mimalloc-static)
+        target_compile_definitions(${name} PRIVATE XIBE_USE_MIMALLOC=1)
+    endif()
+    # The RAG adapter (xibe_rag_obj) includes <rag/rag.hpp>; other objlibs
+    # only need the header path resolvable for transitive includes. Linking
+    # the target as an INTERFACE dep gives every objlib ragcpp's include dir.
+    if(XIBE_HAS_RAGCPP)
+        target_link_libraries(${name} PRIVATE ragcpp::ragcpp)
+        target_compile_definitions(${name} PRIVATE XIBE_HAS_RAGCPP=1)
+    else()
+        target_compile_definitions(${name} PRIVATE XIBE_HAS_RAGCPP=0)
+    endif()
+    # The claybin sandbox backend. A required submodule, so it links
+    # unconditionally and there is no define to get half-applied -- which is
+    # what the old XIBE_HAVE_CLAYBIN guard risked: sandbox.hpp's Backend
+    # enum and sandbox.cpp's dispatch were both gated on it, so a define that
+    # reached some objlibs and not others gave two TUs different ideas about
+    # the enum. An ODR violation, and not a compile error.
+    target_link_libraries(${name} PRIVATE claybin)
+    # richpaste: the clipboard reader (io/clipboard.cpp, `xibe paste`).
+    target_link_libraries(${name} PRIVATE rp)
+    # Header-only access to the linked libs (no actual linking for OBJECT).
+    target_link_libraries(${name} PRIVATE
+        maya::app
+        nlohmann_json::nlohmann_json
+        simdjson::simdjson
+        nghttp2::nghttp2
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+    )
+endfunction()
+
+xibe_objlib(xibe_io_obj        ${XIBE_IO_SOURCES})
+xibe_objlib(xibe_workspace_obj ${XIBE_WORKSPACE_SOURCES})
+xibe_objlib(xibe_airgap_obj    ${XIBE_AIRGAP_SOURCES})
+xibe_objlib(xibe_prefill_obj   ${XIBE_PREFILL_SOURCES})
+xibe_objlib(xibe_provider_obj  ${XIBE_PROVIDER_SOURCES})
+xibe_objlib(xibe_diff_obj      ${XIBE_DIFF_SOURCES})
+xibe_objlib(xibe_rag_obj       ${XIBE_RAG_SOURCES})
+xibe_objlib(xibe_tool_obj      ${XIBE_TOOL_SOURCES})
+xibe_objlib(xibe_runtime_obj   ${XIBE_RUNTIME_NOMAIN_SOURCES})
+# ACP glue is only needed by the exe + acp_integration_test. It also
+# needs the acp::acp include dir (acp/acp.hpp) on top of the standard set.
+xibe_objlib(xibe_acp_obj       ${XIBE_ACP_SOURCES})
+target_link_libraries(xibe_acp_obj PRIVATE acp::acp)
+# src/acp/server.cpp opens `namespace xibe::acp` (the ACP SERVER). Batched
+# into a unity TU with its siblings (which use the GLOBAL `::acp` via bare
+# `acp::`), that name would rebind to xibe::acp and break. Keep this one
+# file out of unity batching — the rest of the objlib still batches.
+if(XIBE_UNITY_BUILD)
+    set_source_files_properties(src/acp/server.cpp PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION ON)
+endif()
+
+# MCP glue — only built when XIBE_MCP is on. Confines the heavy mcp-cpp
+# template instantiation to these two TUs; everything else just sees the
+# light xibe-facing header. Added to the shared object set below so the
+# exe (and any full test that calls tools::registry()) links it.
+if(XIBE_MCP)
+    xibe_objlib(xibe_mcp_obj   ${XIBE_MCP_SOURCES})
+    target_link_libraries(xibe_mcp_obj PRIVATE mcp::mcp)
+    if(TARGET mcp::tools)
+        target_link_libraries(xibe_mcp_obj PRIVATE mcp::tools)
+    endif()
+endif()
+
+# The shared object set every "full" test (and the exe) consumes — the
+# whole runtime minus main.cpp and minus the ACP glue.
+set(XIBE_SHARED_OBJECTS
+    $<TARGET_OBJECTS:xibe_io_obj>
+    $<TARGET_OBJECTS:xibe_workspace_obj>
+    $<TARGET_OBJECTS:xibe_airgap_obj>
+    $<TARGET_OBJECTS:xibe_prefill_obj>
+    $<TARGET_OBJECTS:xibe_provider_obj>
+    $<TARGET_OBJECTS:xibe_diff_obj>
+    $<TARGET_OBJECTS:xibe_rag_obj>
+    $<TARGET_OBJECTS:xibe_tool_obj>
+    $<TARGET_OBJECTS:xibe_runtime_obj>
+)
+if(XIBE_MCP)
+    # registry.cpp (in xibe_tool_obj) references mcp::mcp_tools, so the MCP
+    # glue objects must be in the shared set the exe + every full test link.
+    list(APPEND XIBE_SHARED_OBJECTS $<TARGET_OBJECTS:xibe_mcp_obj>)
+endif()
+
+add_executable(xibe
+    src/runtime/main.cpp
+    src/runtime/run_cli.cpp
+    ${XIBE_SHARED_OBJECTS}
+    $<TARGET_OBJECTS:xibe_acp_obj>
+)
+
+target_include_directories(xibe PRIVATE include)
+# Same reason as xibe_objlib(): the module scan makes every compile
+# uncacheable by ccache. main.cpp is compiled straight into this target, so it
+# needs the property too.
+set_target_properties(xibe PROPERTIES CXX_SCAN_FOR_MODULES OFF)
+# The version lives in one TU (src/version.cpp, in xibe_io_obj); everything
+# else reads ::xibe::version(). Bumping project(VERSION) recompiles just it.
+set_source_files_properties(src/version.cpp PROPERTIES
+    COMPILE_DEFINITIONS XIBE_VERSION="${PROJECT_VERSION}")
+if(XIBE_MCP)
+    # main.cpp branches on XIBE_MCP (the `mcp-serve` subcommand). The objlibs
+    # get this macro via xibe_objlib(); main.cpp is compiled straight into
+    # the exe target, so define it here too.
+    target_compile_definitions(xibe PRIVATE XIBE_MCP=1)
+else()
+    target_compile_definitions(xibe PRIVATE XIBE_MCP=0)
+endif()
+target_link_libraries(xibe PRIVATE
+    maya::app
+    acp::acp
+    nlohmann_json::nlohmann_json
+    simdjson::simdjson
+    nghttp2::nghttp2
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    Threads::Threads
+)
+if(XIBE_MCP AND TARGET mcp::mcp)
+    target_link_libraries(xibe PRIVATE mcp::mcp)
+endif()
+if(XIBE_MCP AND TARGET mcp::tools)
+    target_link_libraries(xibe PRIVATE mcp::tools)
+endif()
+target_link_libraries(xibe PRIVATE claybin rp)
+if(XIBE_HAS_MIMALLOC)
+    # The static target contains both C allocation and global C++ new/delete
+    # overrides when MI_OVERRIDE is enabled.
+    target_link_libraries(xibe PRIVATE mimalloc-static)
+    target_compile_definitions(xibe PRIVATE XIBE_USE_MIMALLOC=1)
+    message(STATUS "xibe: mimalloc allocator override enabled.")
+endif()
+if(XIBE_HAS_RAGCPP)
+    # The RAG engine. The adapter TU (in xibe_rag_obj) is already in the
+    # shared object set; the exe links the library so its symbols resolve.
+    target_link_libraries(xibe PRIVATE ragcpp::ragcpp)
+    message(STATUS "xibe: rag-cpp retrieval engine enabled (vendored).")
+endif()
+if(MAYA_TARGET_WINDOWS)
+    # ws2_32   — Winsock2 (sockets, WSAPoll)
+    # crypt32  — CertOpenSystemStoreW for the Windows root cert loader
+    # shell32  — already needed by existing code paths
+    # winmm    — timeBeginPeriod / timeEndPeriod in main.cpp (the
+    #            `#pragma comment(lib, "winmm.lib")` only works on MSVC).
+    # user32   — kept from before; maya/jaal console code may use it
+    # advapi32 — CredWriteW/CredReadW/CredDeleteW (keystore.cpp) +
+    #            SetNamedSecurityInfoW/SetEntriesInAclW/OpenProcessToken
+    #            (owner-only DACL on the credentials file, auth.cpp)
+    # (richpaste brings its own clipboard libs.)
+    target_link_libraries(xibe PRIVATE
+        ws2_32 crypt32 shell32 winmm
+        user32 advapi32)
+    # Static OpenSSL on Windows additionally pulls in these system libs
+    # (used by libcrypto's CSP / certificate APIs). Innocuous in dynamic
+    # builds — the linker dedupes — but required when XIBE_STANDALONE=ON.
+    if(XIBE_STANDALONE)
+        target_link_libraries(xibe PRIVATE bcrypt secur32 advapi32 user32)
+    endif()
+    # CRITICAL (MinGW/UCRT64): fold libstdc++, libgcc and the winpthread
+    # runtime INTO the exe. Windows has no ELF-style symbol interposition,
+    # so a dynamically-linked libstdc++-6.dll can keep its own allocator
+    # bindings. With mimalloc overriding the exe, a std::string or filesystem
+    # buffer crossing that DLL boundary could otherwise mismatch allocators
+    # and corrupt the heap. Static runtimes collapse the process to one
+    # allocator and remove the runtime DLL dependency.
+    if(NOT MSVC)
+        target_link_options(xibe PRIVATE
+            -static-libstdc++ -static-libgcc
+            -Wl,-Bstatic,--whole-archive -lwinpthread
+            -Wl,--no-whole-archive -Wl,-Bdynamic
+            # MinGW's static libstdc++.a ships cow-stdexcept.o defining the
+            # legacy-ABI logic_error/runtime_error copy ctors, which collide
+            # with the inline SSO-ABI copies the TUs already emitted. The
+            # duplicates are ABI-compatible; let the linker keep the first.
+            # This is the documented -static-libstdc++ workaround on MinGW.
+            -Wl,--allow-multiple-definition)
+    endif()
+endif()
+if(MAYA_TARGET_APPLE)
+    # macOS root cert loader uses the Security and CoreFoundation frameworks.
+    target_link_libraries(xibe PRIVATE
+        "-framework Security"
+        "-framework CoreFoundation")
+endif()
+
+# ── Standalone link knobs (per-platform) ───────────────────────────────
+if(XIBE_STANDALONE AND NOT MSVC)
+    if(MAYA_TARGET_LINUX)
+        # Fold libstdc++ and libgcc into the binary so it runs on machines
+        # with a different distro / ABI version. libc stays dynamic — a
+        # fully-static glibc binary breaks the NSS resolver (DNS, /etc/
+        # nsswitch) and getpwuid_r at runtime. For 100%-static, opt into
+        # XIBE_FULLY_STATIC and build with a musl toolchain.
+        target_link_options(xibe PRIVATE
+            -static-libstdc++ -static-libgcc)
+        if(XIBE_FULLY_STATIC)
+            # HOW WE LINK A BINARY THAT RUNS EVERYWHERE (and the graveyard of
+            # approaches that don't, all confirmed on Alpine 3.21 / GCC 14.2):
+            #
+            #   * `-static-pie` (alone, or + compile flag): Alpine's
+            #     default-PIE musl GCC does NOT pull libc from the archive.
+            #     The output is ET_DYN with `NEEDED libc.musl-*.so` and no
+            #     PT_INTERP -> runs on the Alpine build image, SIGSEGVs on
+            #     glibc/Debian. THIS IS THE v0.2.7 CRASH. (Confirmed twice in
+            #     CI: readelf -d shows NEEDED libc.musl-{x86_64,aarch64}.so.)
+            #   * `-static-pie -static`: link error - `-static` drags in the
+            #     NON-pie CRT (crtbeginT.o) whose R_X86_64_32 reloc "can not
+            #     be used when making a PIE object" (collect2: ld returned 1).
+            #   * `-Wl,-Bstatic --no-dynamic-linker`: driver re-emits
+            #     -Bdynamic for its implicit -lc; NEEDED survives.
+            #
+            # What DOES work, bulletproof: plain `-static -no-pie`. It links
+            # libc from the static archive and emits a classic ET_EXEC with
+            # NO NEEDED and NO PT_INTERP - a true standalone binary that runs
+            # on every Linux userland (glibc Debian/Ubuntu/Fedora, musl
+            # Alpine, 64-bit Raspberry Pi OS). The only thing it does NOT run
+            # on is Android/Bionic (Termux), which refuses ET_EXEC and needs
+            # a PIE - a niche the honest default trades away so `curl | sh`
+            # WORKS for the 99% on normal Linux. Opt into the PIE variant
+            # with -DXIBE_STATIC_PIE=ON when you specifically target Termux
+            # AND have a musl toolchain whose -static-pie truly links libc
+            # statically (the POST_BUILD guard enforces it either way).
+            if(XIBE_STATIC_PIE)
+                target_compile_options(xibe PRIVATE -fPIE)
+                target_link_options(xibe PRIVATE -static-pie)
+            else()
+                # Non-PIE needs a flag at each stage, and they are different
+                # flags: -fno-pie makes the compiler emit non-PIC code, and
+                # -no-pie makes the linker emit ET_EXEC (not a half-PIE that
+                # keeps a NEEDED). -no-pie at compile time does nothing
+                # (clang says so: -Wunused-command-line-argument).
+                target_compile_options(xibe PRIVATE -fno-pie)
+                target_link_options(xibe PRIVATE -static -no-pie)
+                # crtbeginT.o registers every FDE with libgcc before main
+                # (~0.5 ms, half of `--version`). The unwinder finds FDEs
+                # through PT_GNU_EH_FRAME anyway, so make that a no-op.
+                target_sources(xibe PRIVATE src/runtime/static_eh.cpp)
+                target_link_options(xibe PRIVATE -Wl,--eh-frame-hdr
+                    -Wl,--defsym=__register_frame_info=xibe_skip_frame_registration
+                    -Wl,--defsym=__deregister_frame_info=xibe_skip_frame_registration)
+            endif()
+            # musl's default new-thread stack is 128 KiB, vs glibc's 8 MiB.
+            # OpenSSL's SSL_connect (cert-chain verification) plus
+            # nghttp2 session init plus the local autos in dial_tcp
+            # overruns 128 KiB on long chains, surfacing as a random
+            # SIGSEGV in the prewarm thread on the musl-static release
+            # binary (the glibc-dynamic dev build never hits it).
+            # PT_GNU_STACK p_memsz is what musl reads to size every
+            # pthread_create — bumping it via -z stack-size fixes the
+            # detached prewarm thread, the grep tool's worker pool, and
+            # any pthread created inside statically-linked third-party
+            # libs we don't control. 8 MiB matches glibc's default so
+            # the musl-static and glibc-dynamic builds behave the same.
+            target_link_options(xibe PRIVATE -Wl,-z,stack-size=8388608)
+        endif()
+        # Static OpenSSL pulls in libdl and libpthread (both already
+        # implicit) plus libz (compression) for some builds. Add libz
+        # defensively; harmless when not needed.
+        find_library(ZLIB_STATIC NAMES libz.a z)
+        if(ZLIB_STATIC)
+            target_link_libraries(xibe PRIVATE ${ZLIB_STATIC})
+        endif()
+    elseif(MAYA_TARGET_APPLE)
+        # macOS doesn't allow truly-static system frameworks (libSystem
+        # is required to be dynamic), but third-party libs can be static.
+        # OPENSSL_USE_STATIC_LIBS already handled OpenSSL above.
+        #
+        # -liconv: the release folds GCC's libstdc++ in statically, and its
+        # format.o (std::format/std::print with chrono or locale) calls
+        # iconv_open/iconv/iconv_close. libSystem does NOT export those on
+        # macOS -- they live in /usr/lib/libiconv.2.dylib, present on every
+        # macOS -- so without this the link fails (it broke the 0.9.20 mac
+        # release). Harmless when nothing references it.
+        target_link_libraries(xibe PRIVATE iconv)
+    endif()
+endif()
+
+# Build-time ELF-shape guard for the fully-static Linux binary. This is the
+# LAST line of defence against the v0.2.7 disaster, and unlike the CI readelf
+# checks it runs on EVERY build path that produces the shipping binary:
+# the release workflow, a local `XIBE_FULLY_STATIC=ON` build, AND the
+# installer's `--build` / auto-fallback source build. A correct static-PIE is
+# ET_DYN with a PT_PHDR, no PT_INTERP, and no NEEDED dynamic library. If the
+# musl/Alpine driver silently downgraded the link to a dynamic-PIE (the
+# exact v0.2.7 x86_64 failure: NEEDED libc.musl-*.so + no INTERP → SIGSEGV on
+# glibc), fail the BUILD here — a broken artifact can never reach a release
+# again, no matter which pipeline built it.
+if(XIBE_STANDALONE AND XIBE_FULLY_STATIC
+        AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MSVC)
+    find_program(READELF_EXE NAMES readelf llvm-readelf)
+    if(READELF_EXE)
+        add_custom_command(TARGET xibe POST_BUILD
+            COMMAND ${CMAKE_COMMAND}
+                -DBIN=$<TARGET_FILE:xibe>
+                -DREADELF=${READELF_EXE}
+                -P ${CMAKE_SOURCE_DIR}/cmake/assert_static_pie.cmake
+            VERBATIM
+            COMMENT "Verifying static-PIE ELF shape (no NEEDED / no INTERP)")
+    else()
+        message(WARNING
+            "xibe: readelf not found — cannot verify the static-PIE ELF "
+            "shape at build time. Install binutils so a downgraded "
+            "dynamic-PIE link (the v0.2.7 crash) fails the build.")
+    endif()
+endif()
+
+# Diagnostic: print a one-liner at configure time so contributors know
+# what they're building. Helps catch the "I forgot the flag" case.
+if(XIBE_STANDALONE)
+    message(STATUS "xibe: STANDALONE build — third-party deps statically linked.")
+    if(XIBE_STANDALONE_OPENSSL_FALLBACK)
+        message(WARNING
+            "xibe: STANDALONE requested OpenSSL static libs (.a) but only the "
+            "shared library was found — the binary will still depend on libssl/"
+            "libcrypto at runtime. To get a fully standalone exe, install the "
+            "static OpenSSL package (Alpine: openssl-libs-static; Arch AUR: "
+            "openssl-static; Fedora: openssl-static; or build from source).")
+    endif()
+elseif(XIBE_STATIC_RUNTIME AND MSVC)
+    message(STATUS "xibe: static MSVC runtime (/MT).")
+endif()
+
+# ── Shared compile flags applied to xibe ─────────────────────────
+# (xibe_apply_compile_flags is defined up top, before the OBJECT libs.)
+xibe_apply_compile_flags(xibe)
+
+# xibe-exe-only MSVC link-time codegen (consumes the /GL objects).
+if(MSVC)
+    target_link_options(xibe PRIVATE
+        $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:
+            /LTCG              # link-time codegen (consumes /GL .obj files)
+            /OPT:REF           # remove unreferenced functions/data
+            /OPT:ICF=3         # fold identical COMDATs (3 passes)
+            /INCREMENTAL:NO    # full link only — smaller exe, better IPO
+            /DEBUG:NONE        # no PDB in Release
+        >
+    )
+endif()
+
+# nghttp2 is linked statically from vcpkg on MSVC; without NGHTTP2_STATICLIB
+# its header marks every symbol __declspec(dllimport). http.cpp used to be
+# compiled with /Zc:preprocessor- as well, but that fought the global
+# /Zc:preprocessor (D9025) and put maya's DSL headers, which need the
+# conforming preprocessor, under the legacy one. What nghttp2.h actually
+# lacked on MSVC was ssize_t, which http.cpp now defines before the include.
+# Applied directory-wide so the io OBJECT library's http.cpp gets it too.
+if(MSVC)
+    set_property(SOURCE src/io/http.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS NGHTTP2_STATICLIB)
+endif()
+# Opt-in sanitizer build: `cmake -B build-san -DXIBE_SANITIZE=address,undefined`.
+# Separate from CMAKE_BUILD_TYPE so CI / contributors can flip it without
+# redefining the whole toolchain.
+set(XIBE_SANITIZE "" CACHE STRING
+    "Comma-separated sanitizers for xibe (e.g. address,undefined or thread). Empty to disable.")
+if(XIBE_SANITIZE AND NOT MSVC)
+    message(STATUS "xibe: building with -fsanitize=${XIBE_SANITIZE}")
+    target_compile_options(xibe PRIVATE
+        -fsanitize=${XIBE_SANITIZE} -fno-omit-frame-pointer -g)
+    target_link_options(xibe PRIVATE -fsanitize=${XIBE_SANITIZE})
+endif()
+
+# ── Security hardening + release strip ──────────────────────────────
+# Free defense-in-depth for the SHIPPING binary (SECURITY_AUDIT.md #5: no
+# explicit ASLR/DEP/RELRO). All zero-behaviour-change:
+#   -fstack-protector-strong   canary on any frame with a local array/aggregate
+#   -D_FORTIFY_SOURCE=2         compile-time + runtime bounds checks on libc
+#                              str/mem/printf calls (needs an optimizing build)
+#   -fPIE / -pie               position-independent exe → full ASLR of .text
+#   -Wl,-z,relro,-z,now        GOT mapped read-only after startup (full RELRO)
+#   -Wl,-z,noexecstack         non-executable stack marker
+# Skipped under sanitizers (they own the runtime + want frame pointers) and on
+# MSVC (has its own /GS /DYNAMICBASE /NXCOMPAT defaults). RELRO/noexecstack are
+# ELF-only; the linker no-ops them elsewhere, but gate to be explicit.
+if(NOT MSVC AND NOT XIBE_SANITIZE)
+    target_compile_options(xibe PRIVATE -fstack-protector-strong)
+    # -fPIE only for builds that actually produce a PIE. The default
+    # fully-static build is -static -no-pie (ET_EXEC), where -fPIE would
+    # fight -no-pie; skip it there. Every other build (dynamic, or the
+    # opt-in XIBE_STATIC_PIE Termux variant) gets -fPIE for full ASLR.
+    if(NOT (XIBE_FULLY_STATIC AND NOT XIBE_STATIC_PIE))
+        target_compile_options(xibe PRIVATE -fPIE)
+    endif()
+    # _FORTIFY_SOURCE requires -O1+; only define it for optimizing configs so
+    # a Debug build doesn't emit the "requires optimization" warning per TU.
+    #
+    # A hardening toolchain spec or distro packager flags (e.g. Arch makepkg's
+    # `-D_FORTIFY_SOURCE=3` injected via CFLAGS, or a hardened GCC spec file
+    # that predefines it with no -D at all) can already define the macro.
+    # Adding our own -D after it trips GCC's "`_FORTIFY_SOURCE' redefined"
+    # warning. Detect a predefinition at configure time (a compile probe, not
+    # a flag-string scan — spec-file hardening injects no visible flag) and
+    # yield: the toolchain's value is the packager's hardening choice.
+    # (PR #33, sail3r.)
+    set(_agt_req_quiet_save ${CMAKE_REQUIRED_QUIET})
+    set(CMAKE_REQUIRED_QUIET YES)
+    check_cxx_source_compiles("
+        #ifndef _FORTIFY_SOURCE
+        #error _FORTIFY_SOURCE is not predefined by the toolchain
+        #endif
+        int main() { return 0; }
+    " XIBE_FORTIFY_PREDEFINED)
+    set(CMAKE_REQUIRED_QUIET ${_agt_req_quiet_save})
+    unset(_agt_req_quiet_save)
+    if(NOT XIBE_FORTIFY_PREDEFINED)
+        target_compile_definitions(xibe PRIVATE
+            $<$<NOT:$<CONFIG:Debug>>:_FORTIFY_SOURCE=2>)
+    endif()
+    # A fully-static build already carries its own PIE decision (-static-pie
+    # or -no-pie); adding a bare -pie here would fight it. Only add -pie for
+    # the non-static path.
+    if(MAYA_TARGET_ELF_UNIX)
+        # RELRO + BIND_NOW + non-exec stack are GNU-ld / lld (ELF) features.
+        # Apple ld64 rejects -z; MSVC handled above.
+        if(NOT XIBE_FULLY_STATIC)
+            target_link_options(xibe PRIVATE -pie)
+        endif()
+        target_link_options(xibe PRIVATE
+            -Wl,-z,relro,-z,now
+            -Wl,-z,noexecstack)
+    elseif(NOT MAYA_TARGET_APPLE AND NOT XIBE_FULLY_STATIC)
+        # Non-ELF, non-Apple UNIX. On Apple, PIE is the linker default and a
+        # bare -pie only trips clang's "argument unused during compilation"
+        # warning, so skip it there.
+        target_link_options(xibe PRIVATE -pie)
+    endif()
+endif()
+
+# Strip the release binary. LTO + -O3 already shipped ~14 MB with a full
+# symbol table the running app never needs; --strip-all drops the .symtab /
+# .debug sections (typically >50%). Never strip Debug/RelWithDebInfo (you want
+# the symbols) or sanitizer builds (strip breaks ASan symbolization), and skip
+# on Apple (macOS+GCC keeps a live LTO LOAD segment strip can't touch — see the
+# IPO note above; the release path there strips via a separate step) and MSVC
+# (PDBs are external, nothing to strip off the .exe).
+if(NOT MSVC AND NOT MAYA_TARGET_APPLE AND NOT XIBE_SANITIZE
+        AND (CMAKE_BUILD_TYPE STREQUAL "Release"
+          OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel"))
+    target_link_options(xibe PRIVATE -Wl,--strip-all)
+endif()
+# macOS: ld64 drops unreferenced functions and data with -dead_strip (Mach-O
+# objects are already split per symbol, so no -ffunction-sections needed).
+# Without it the arm64 release was 48 MB against 24 MB on Linux, where LTO
+# and --gc-sections do the same job; GCC on macOS gets no LTO (see above).
+if(MAYA_TARGET_APPLE AND NOT XIBE_SANITIZE
+        AND (CMAKE_BUILD_TYPE STREQUAL "Release"
+          OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel"))
+    target_link_options(xibe PRIVATE -Wl,-dead_strip)
+endif()
+
+# Opt-in profile-guided optimization (-DXIBE_PGO=generate|use).
+include(XibePGO)
+
+# ─────────────────────────────────────────────────────────────────────
+# Tests / benchmarks (opt-in via -DXIBE_BUILD_TESTS=ON, default OFF)
+# ─────────────────────────────────────────────────────────────────────
+#
+# Off by default so plain `cmake -B build` keeps building only the
+# shipping binary. Turn on when iterating on perf or running CI.
+#
+# Each test target links the FULL runtime + tool stack (no main.cpp) so
+# the bench is exercising the same code paths the production binary
+# would run — not a stripped-down stand-in.
+option(XIBE_BUILD_TESTS "Build the test + benchmark binaries." OFF)
+if(XIBE_BUILD_TESTS)
+    enable_testing()
+
+    # macOS SDK + GCC: the same `_Static_assert` arm64 macros from
+    # <mach/*.h> that the `xibe` target aliases above (see the
+    # APPLE+GNU block) also fire in the test/bench TUs — they link the
+    # full IO/tool/runtime stack (subprocess.cpp pulls <spawn.h> → mach
+    # headers). The xibe-target alias is PRIVATE, so it doesn't reach
+    # these separate executables; apply it directory-wide here so every
+    # target defined below inherits it. AppleClang doesn't need it (and
+    # can't build this tree anyway — it doesn't advertise cxx_std_26).
+    if(MAYA_TARGET_APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_compile_definitions(_Static_assert=static_assert)
+    endif()
+
+    # ── The test suite lives in cmake/XibeTests.cmake ────────────────────
+    # One xibe_test() declaration per test; the tests / tests_gating /
+    # sanitizer_tests aggregates are DERIVED from the registry (no hand-listed
+    # parallel lists). See cmake/XibeTestRegistry.cmake + cmake/DESIGN.md.
+    include(XibeTests)
+
+    # The test suite is written against POSIX setenv/unsetenv (it sandboxes
+    # HOME and the workspace per test). UCRT lacks them, so on Windows every
+    # source under tests/ force-includes one shim. A source property, so it
+    # reaches every test target however it is defined (consolidated, standalone
+    # or raw) and never the product.
+    if(MAYA_TARGET_WINDOWS)
+        file(GLOB_RECURSE _xibe_test_srcs CONFIGURE_DEPENDS
+             ${CMAKE_SOURCE_DIR}/tests/*.cpp)
+        set_source_files_properties(${_xibe_test_srcs} PROPERTIES
+            COMPILE_OPTIONS "-include;${CMAKE_SOURCE_DIR}/tests/win_posix_compat.hpp")
+    endif()
+endif()
